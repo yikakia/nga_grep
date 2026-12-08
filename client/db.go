@@ -41,7 +41,8 @@ import (
 //
 // 另外，mattn 的 DSN 不支持 wal_autocheckpoint（SQLite 默认 1000 页），
 // 这里通过给驱动挂 ConnectHook，把每条新连接的 PRAGMA wal_autocheckpoint
-// 设为 defaultWalAutoCheckpoint（10 页），让 -wal 文件保持很小、checkpoint 更及时。
+// 设为 defaultWalAutoCheckpoint（默认 100 页，约 400KB），让 -wal 文件保持较小、
+// checkpoint 更及时，同时避免 checkpoint 过于频繁拖慢写入。
 //
 // 注意：WAL 依赖 -wal / -shm 两个伴生文件以及进程间共享内存，
 // db 文件必须放在本机文件系统上（不能是网络盘）。
