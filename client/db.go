@@ -2,15 +2,18 @@ package client
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"maps"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	validation "github.com/go-ozzo/ozzo-validation/v4"
+	"github.com/mattn/go-sqlite3"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
@@ -36,6 +39,10 @@ import (
 // 这里也不使用 cache=shared：共享缓存会把锁粒度放大到表级、更容易出现 SQLITE_LOCKED，
 // 多进程场景下不需要它，保持默认的 private 缓存即可。
 //
+// 另外，mattn 的 DSN 不支持 wal_autocheckpoint（SQLite 默认 1000 页），
+// 这里通过给驱动挂 ConnectHook，把每条新连接的 PRAGMA wal_autocheckpoint
+// 设为 defaultWalAutoCheckpoint（10 页），让 -wal 文件保持很小、checkpoint 更及时。
+//
 // 注意：WAL 依赖 -wal / -shm 两个伴生文件以及进程间共享内存，
 // db 文件必须放在本机文件系统上（不能是网络盘）。
 const (
@@ -51,7 +58,38 @@ const (
 	// maxIdleConns 与上限保持一致：每条连接建立时都会执行一遍 PRAGMA，
 	// 保活可以减少反复建连的开销。
 	maxIdleConns = maxOpenConns
+
+	// defaultWalAutoCheckpoint 是每条连接上 PRAGMA wal_autocheckpoint 的值，单位是 WAL 页。
+	// SQLite 默认 1000 页（4KB 页约 4MB），这里改成 100 页（约 400KB）：
+	// -wal 文件会一直保持很小，读进程不用读很长的 WAL，checkpoint 也更及时；
+	// 代价是 checkpoint（含 fsync）更频繁，写入吞吐会略微下降。
+	defaultWalAutoCheckpoint = 100
 )
+
+// sqliteDriverName 是注册给 database/sql 的驱动名，避免与 mattn 自带的 "sqlite3" 冲突。
+const sqliteDriverName = "sqlite3_nga_grep"
+
+var registerDriverOnce sync.Once
+
+// registerDriver 注册一个挂了 ConnectHook 的 mattn 驱动。
+//
+// mattn 的 DSN 只认识它内置的几个 PRAGMA 参数（_journal_mode、_busy_timeout 等），
+// wal_autocheckpoint 不在其中；而 PRAGMA 是连接级的设置，必须在每条新连接建立时执行，
+// 所以这里用 ConnectHook，而不是在拿到 *sql.DB 之后执行一次。
+func registerDriver() {
+	registerDriverOnce.Do(func() {
+		sql.Register(sqliteDriverName, &sqlite3.SQLiteDriver{
+			ConnectHook: func(conn *sqlite3.SQLiteConn) error {
+				_, err := conn.ExecContext(
+					context.Background(),
+					fmt.Sprintf("PRAGMA wal_autocheckpoint = %d;", defaultWalAutoCheckpoint),
+					nil,
+				)
+				return err
+			},
+		})
+	})
+}
 
 // DSNParams 返回 SQLite 在「多进程 + 连接池」下并发安全所需的 DSN 参数。
 func DSNParams() map[string]string {
@@ -116,13 +154,22 @@ func NewDB(dsn string) *gorm.DB {
 // Open 同 NewDB，但把错误返回给调用方。
 func Open(dsn string) (*gorm.DB, error) {
 	dsn = BuildDSN(dsn, DSNParams())
+	registerDriver()
 
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	// 自己建立 *sql.DB 再交给 gorm，这样每条连接都会走上面注册的驱动（带 ConnectHook）。
+	sqlDB, err := sql.Open(sqliteDriverName, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite failed: dsn=%q: %w", dsn, err)
 	}
 
+	db, err := gorm.Open(sqlite.New(sqlite.Config{DSN: dsn, Conn: sqlDB}), &gorm.Config{})
+	if err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("open sqlite failed: dsn=%q: %w", dsn, err)
+	}
+
 	if err := configurePool(db); err != nil {
+		_ = sqlDB.Close()
 		return nil, fmt.Errorf("configure sqlite pool failed: dsn=%q: %w", dsn, err)
 	}
 	return db, nil
@@ -148,6 +195,8 @@ type Pragmas struct {
 	Synchronous int `json:"synchronous"`
 	// BusyTimeout 单位毫秒。
 	BusyTimeout int `json:"busyTimeout"`
+	// WalAutoCheckpoint 每积累多少页 WAL 触发一次 checkpoint。
+	WalAutoCheckpoint int `json:"walAutoCheckpoint"`
 }
 
 //func (p Pragmas) validate() error {
@@ -167,6 +216,7 @@ func (p Pragmas) Validate() error {
 			return strings.EqualFold(p.JournalMode, "wal")
 		}, "journal_mode want wal")),
 		validation.Field(&p.BusyTimeout, validation.Required, validation.Min(0)),
+		validation.Field(&p.WalAutoCheckpoint, validation.Required, validation.Min(1)),
 	)
 }
 
@@ -186,6 +236,9 @@ func QueryPragmas(db *gorm.DB) (Pragmas, error) {
 	}
 	if err := sqlDB.QueryRowContext(context.Background(), "PRAGMA busy_timeout").Scan(&p.BusyTimeout); err != nil {
 		return Pragmas{}, fmt.Errorf("query busy_timeout: %w", err)
+	}
+	if err := sqlDB.QueryRowContext(context.Background(), "PRAGMA wal_autocheckpoint").Scan(&p.WalAutoCheckpoint); err != nil {
+		return Pragmas{}, fmt.Errorf("query wal_autocheckpoint: %w", err)
 	}
 	return p, nil
 }

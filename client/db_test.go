@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -63,11 +64,35 @@ func TestNewDBAppliesConcurrencyPragmas(t *testing.T) {
 	assert.Equal(t, "wal", pragmas.JournalMode)
 	assert.EqualValues(t, 1, pragmas.Synchronous) // NORMAL
 	assert.EqualValues(t, busyTimeout.Milliseconds(), pragmas.BusyTimeout)
+	assert.Equal(t, defaultWalAutoCheckpoint, pragmas.WalAutoCheckpoint)
 	require.NoError(t, pragmas.Validate())
 
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	assert.Equal(t, maxOpenConns, sqlDB.Stats().MaxOpenConnections)
+}
+
+// TestWalAutoCheckpointOnEveryConnection 验证 ConnectHook 对连接池里每条新连接都生效，
+// 而不是只在第一条连接上执行一次。
+func TestWalAutoCheckpointOnEveryConnection(t *testing.T) {
+	db := NewDB(filepath.Join(t.TempDir(), "nga.db"))
+	t.Cleanup(func() { closeDB(t, db) })
+
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	for i := range 2 {
+		// sql.Conn 是池里一条独立的物理连接。
+		conn, err := sqlDB.Conn(ctx)
+		require.NoError(t, err)
+
+		var autocheckpoint int
+		require.NoError(t, conn.QueryRowContext(ctx, "PRAGMA wal_autocheckpoint").Scan(&autocheckpoint))
+		assert.Equalf(t, defaultWalAutoCheckpoint, autocheckpoint, "connection #%d", i)
+
+		require.NoError(t, conn.Close())
+	}
 }
 
 // TestConcurrentReadWriteAcrossTwoPools 用两个 *gorm.DB 指向同一个文件，
@@ -143,9 +168,10 @@ func closeDB(t *testing.T, db *gorm.DB) {
 
 func TestPragmas_Validate(t *testing.T) {
 	type fields struct {
-		JournalMode string
-		Synchronous int
-		BusyTimeout int
+		JournalMode       string
+		Synchronous       int
+		BusyTimeout       int
+		WalAutoCheckpoint int
 	}
 	tests := []struct {
 		name    string
@@ -155,40 +181,63 @@ func TestPragmas_Validate(t *testing.T) {
 		{
 			name: "std paramas",
 			fields: fields{
-				JournalMode: "wal",
-				BusyTimeout: 5000,
+				JournalMode:       "wal",
+				BusyTimeout:       5000,
+				WalAutoCheckpoint: 10,
 			},
 			wantErr: assert.NoError,
 		},
 		{
 			name: "journal_mode=WALL",
 			fields: fields{
-				JournalMode: "WALL",
-				BusyTimeout: 5000,
+				JournalMode:       "WALL",
+				BusyTimeout:       5000,
+				WalAutoCheckpoint: 10,
 			},
 			wantErr: assert.Error,
 		},
 		{
 			name: "journal_mode=WAL",
 			fields: fields{
-				JournalMode: "WAL",
-				BusyTimeout: 5000,
+				JournalMode:       "WAL",
+				BusyTimeout:       5000,
+				WalAutoCheckpoint: 10,
 			},
 			wantErr: assert.NoError,
 		},
 		{
 			name: "busy_timeout=0",
 			fields: fields{
-				JournalMode: "wal",
-				BusyTimeout: 0,
+				JournalMode:       "wal",
+				BusyTimeout:       0,
+				WalAutoCheckpoint: 10,
 			},
 			wantErr: assert.Error,
 		},
 		{
 			name: "busy_timeout=-1",
 			fields: fields{
-				JournalMode: "wal",
-				BusyTimeout: -1,
+				JournalMode:       "wal",
+				BusyTimeout:       -1,
+				WalAutoCheckpoint: 10,
+			},
+			wantErr: assert.Error,
+		},
+		{
+			name: "wal_autocheckpoint=0",
+			fields: fields{
+				JournalMode:       "wal",
+				BusyTimeout:       5000,
+				WalAutoCheckpoint: 0,
+			},
+			wantErr: assert.Error,
+		},
+		{
+			name: "wal_autocheckpoint=-1",
+			fields: fields{
+				JournalMode:       "wal",
+				BusyTimeout:       5000,
+				WalAutoCheckpoint: -1,
 			},
 			wantErr: assert.Error,
 		},
@@ -196,9 +245,10 @@ func TestPragmas_Validate(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			p := Pragmas{
-				JournalMode: tt.fields.JournalMode,
-				Synchronous: tt.fields.Synchronous,
-				BusyTimeout: tt.fields.BusyTimeout,
+				JournalMode:       tt.fields.JournalMode,
+				Synchronous:       tt.fields.Synchronous,
+				BusyTimeout:       tt.fields.BusyTimeout,
+				WalAutoCheckpoint: tt.fields.WalAutoCheckpoint,
 			}
 			//tt.wantErr(t, p.validate(), fmt.Sprintf("validate()"))
 			tt.wantErr(t, p.Validate(), fmt.Sprintf("Validate()"))

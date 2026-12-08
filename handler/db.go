@@ -22,8 +22,9 @@ var (
 // 由于 HTTP 与 sync 可能并发启动，为避免对 [`gen.SetDefault()`](model/gen/gen.go:24) 的并发写造成数据竞争，
 // 这里使用 sync.Once 确保只初始化一次。
 //
-// 连接本身由 [`client.NewDB`](client/db.go) 统一配置并发安全参数（WAL / busy_timeout / BEGIN IMMEDIATE），
-// 因此 sync 与 server 两个进程可以同时打开同一个 db 文件：读不阻塞写，写与写之间自动排队。
+// 连接本身由 [`client.NewDB`](client/db.go) 统一配置并发安全参数（WAL / busy_timeout / BEGIN IMMEDIATE /
+// wal_autocheckpoint=100），因此 sync 与 server 两个进程可以同时打开同一个 db 文件：
+// 读不阻塞写，写与写之间自动排队。
 //
 // 注意：若在同一进程中传入不同的 dbPath，将直接 panic。
 func InitDefaultDB(dbPath string) {
@@ -71,5 +72,6 @@ func logDBPragmas(db *gorm.DB, dbPath string) {
 		slog.String("journal_mode", pragmas.JournalMode),
 		slog.Int("synchronous", pragmas.Synchronous),
 		slog.Int("busy_timeout_ms", pragmas.BusyTimeout),
+		slog.Int("wal_autocheckpoint", pragmas.WalAutoCheckpoint),
 	)
 }
