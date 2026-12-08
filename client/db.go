@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	validation "github.com/go-ozzo/ozzo-validation/v4"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
@@ -149,15 +150,24 @@ type Pragmas struct {
 	BusyTimeout int `json:"busyTimeout"`
 }
 
+//func (p Pragmas) validate() error {
+//	if !strings.EqualFold(p.JournalMode, "wal") {
+//		return fmt.Errorf("journal_mode=%q, want WAL", p.JournalMode)
+//	}
+//	if p.BusyTimeout <= 0 {
+//		return fmt.Errorf("busy_timeout=%d, want > 0", p.BusyTimeout)
+//	}
+//	return nil
+//}
+
 // Validate 校验连接是否具备并发读写的能力。
 func (p Pragmas) Validate() error {
-	if !strings.EqualFold(p.JournalMode, "wal") {
-		return fmt.Errorf("journal_mode=%q, want WAL", p.JournalMode)
-	}
-	if p.BusyTimeout <= 0 {
-		return fmt.Errorf("busy_timeout=%d, want > 0", p.BusyTimeout)
-	}
-	return nil
+	return validation.ValidateStruct(&p,
+		validation.Field(&p.JournalMode, validation.Required, validation.NewStringRule(func(s string) bool {
+			return strings.EqualFold(p.JournalMode, "wal")
+		}, "journal_mode want wal")),
+		validation.Field(&p.BusyTimeout, validation.Required, validation.Min(0)),
+	)
 }
 
 // QueryPragmas 读取连接上实际生效的 PRAGMA，用于启动日志与测试断言。

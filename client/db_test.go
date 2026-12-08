@@ -140,3 +140,68 @@ func closeDB(t *testing.T, db *gorm.DB) {
 	require.NoError(t, err)
 	require.NoError(t, sqlDB.Close())
 }
+
+func TestPragmas_Validate(t *testing.T) {
+	type fields struct {
+		JournalMode string
+		Synchronous int
+		BusyTimeout int
+	}
+	tests := []struct {
+		name    string
+		fields  fields
+		wantErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "std paramas",
+			fields: fields{
+				JournalMode: "wal",
+				BusyTimeout: 5000,
+			},
+			wantErr: assert.NoError,
+		},
+		{
+			name: "journal_mode=WALL",
+			fields: fields{
+				JournalMode: "WALL",
+				BusyTimeout: 5000,
+			},
+			wantErr: assert.Error,
+		},
+		{
+			name: "journal_mode=WAL",
+			fields: fields{
+				JournalMode: "WAL",
+				BusyTimeout: 5000,
+			},
+			wantErr: assert.NoError,
+		},
+		{
+			name: "busy_timeout=0",
+			fields: fields{
+				JournalMode: "wal",
+				BusyTimeout: 0,
+			},
+			wantErr: assert.Error,
+		},
+		{
+			name: "busy_timeout=-1",
+			fields: fields{
+				JournalMode: "wal",
+				BusyTimeout: -1,
+			},
+			wantErr: assert.Error,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := Pragmas{
+				JournalMode: tt.fields.JournalMode,
+				Synchronous: tt.fields.Synchronous,
+				BusyTimeout: tt.fields.BusyTimeout,
+			}
+			//tt.wantErr(t, p.validate(), fmt.Sprintf("validate()"))
+			tt.wantErr(t, p.Validate(), fmt.Sprintf("Validate()"))
+		})
+	}
+}
